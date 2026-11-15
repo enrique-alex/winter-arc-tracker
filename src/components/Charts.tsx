@@ -4,7 +4,10 @@ import type { BiometricEntry, ExerciseLog, WeeklyStat } from '../types/workout';
 import { getLift1RMSeries, toNumeric } from '../utils/calculations';
 
 export function TonnageChart({ weeklyStats }: { weeklyStats: WeeklyStat[] }) {
-  const maxTonnage = Math.max(1000, ...weeklyStats.map((w) => w.tonnage));
+  const hasAnyTonnage = weeklyStats.some((w) => w.tonnage > 0);
+  const maxTonnage = hasAnyTonnage
+    ? Math.max(2000, ...weeklyStats.map((w) => w.tonnage))
+    : 40000;
   const width = 560;
   const height = 190;
   const padLeft = 36;

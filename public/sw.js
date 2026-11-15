@@ -1,4 +1,4 @@
-const CACHE_NAME = 'winter-arc-pwa-v1';
+const CACHE_NAME = 'winter-arc-pwa-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
