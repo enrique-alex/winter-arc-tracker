@@ -11,14 +11,124 @@ import type {
 } from '../types/workout';
 
 export function buildDefaultSetLogs(sets: number, weight: number | string, reps: number | string): SetEntry[] {
-  const wStr = weight !== '' && Number(weight) > 0 ? String(weight) : '';
-  const rStr = reps !== '' && Number(reps) > 0 ? String(reps) : '';
+  const rawW = String(weight ?? '').trim().replace(',', '.');
+  const wNum = Number(rawW);
+  const wStr = rawW !== '' && Number.isFinite(wNum) && wNum >= 0 ? rawW : '';
+  const rawR = String(reps ?? '').trim().replace(',', '.');
+  const rNum = Number(rawR);
+  const rStr = rawR !== '' && Number.isFinite(rNum) && rNum > 0 ? rawR : '';
   return Array.from({ length: sets }, (_, idx) => ({
     setIndex: idx + 1,
     weight: wStr,
     reps: rStr,
     done: false,
   }));
+}
+
+export function sanitizeDecimalInput(raw: string): string {
+  const normalized = raw.replace(/,/g, '.').replace(/[^\d.]/g, '');
+  const firstDot = normalized.indexOf('.');
+  if (firstDot === -1) return normalized.slice(0, 6);
+  const intPart = normalized.slice(0, firstDot);
+  const decPart = normalized.slice(firstDot + 1).replace(/\./g, '').slice(0, 2);
+  return `${intPart}.${decPart}`;
+}
+
+export function sanitizeIntegerInput(raw: string): string {
+  return raw.replace(/[^\d]/g, '').slice(0, 3);
+}
+
+export function normalizeRpeValue(raw: string | number | undefined): string {
+  if (raw === undefined || raw === null) return '';
+  const s = String(raw).trim();
+  if (!s) return '';
+
+  // Rescue legacy Google Sheets Date coercion (e.g., "8.5" -> "Fri May 08 2026...")
+  // Match explicit calendar tokens first so timezone shifts never alter the day (e.g., May 08 -> 8.5)
+  const mayTextMatch = s.match(/\bMay\s+0?([6-9]|10)\b/i);
+  if (mayTextMatch) {
+    return `${Number(mayTextMatch[1])}.5`;
+  }
+  const mayIsoMatch = s.match(/^\d{4}-05-0?([6-9]|10)(?:$|T)/);
+  if (mayIsoMatch) {
+    return `${Number(mayIsoMatch[1])}.5`;
+  }
+  if (/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+/i.test(s) || /^\d{4}-\d{2}-\d{2}/.test(s)) {
+    const parsed = new Date(s);
+    if (!Number.isNaN(parsed.getTime())) {
+      const day = parsed.getDate();
+      const month = parsed.getMonth() + 1;
+      if (day >= 6 && day <= 10 && month === 5) {
+        return `${day}.5`;
+      }
+    }
+    return '';
+  }
+
+  const normalized = s.replace(',', '.');
+  const n = Number(normalized);
+  if (!Number.isFinite(n) || n < 5 || n > 10) return '';
+  return String(Math.round(n * 10) / 10);
+}
+
+export function parseSheetNoteToSets(
+  sheetNote: string | undefined,
+  plannedSetsCount: number,
+  allDone: boolean
+): { setLogs: SetEntry[]; hasDistinctSets: boolean } | null {
+  if (!sheetNote) return null;
+  const trimmed = sheetNote.trim();
+  if (!trimmed.startsWith('Séries:')) return null;
+
+  const body = trimmed.replace(/^Séries:\s*/i, '').replace(/\s*\(Total:[\s\S]*$/i, '').trim();
+  if (!body) return null;
+
+  const tokens = body.split('/').map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 0) return null;
+
+  const parsed: SetEntry[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const matchWeighted = tok.match(/^(\d+(?:[.,]\d+)?)\s*[×x]\s*(\d+(?:[.,]\d+)?)$/i);
+    if (matchWeighted) {
+      const w = matchWeighted[1].replace(',', '.');
+      const r = matchWeighted[2].replace(',', '.');
+      parsed.push({
+        setIndex: i + 1,
+        weight: w,
+        reps: r,
+        done: allDone,
+      });
+      continue;
+    }
+    const matchRepsOnly = tok.match(/^(\d+(?:[.,]\d+)?)$/);
+    if (matchRepsOnly) {
+      const r = matchRepsOnly[1].replace(',', '.');
+      parsed.push({
+        setIndex: i + 1,
+        weight: '',
+        reps: r,
+        done: allDone,
+      });
+    }
+  }
+
+  if (parsed.length === 0) return null;
+
+  const uniqueSignatures = new Set(parsed.map((p) => `${p.weight}x${p.reps}`));
+  const hasDistinctSets = uniqueSignatures.size > 1 || parsed.length !== plannedSetsCount;
+
+  const targetLen = Math.max(plannedSetsCount, parsed.length);
+  const result: SetEntry[] = [];
+  for (let i = 0; i < targetLen; i++) {
+    if (parsed[i]) {
+      result.push({ ...parsed[i], setIndex: i + 1 });
+    } else {
+      result.push({ setIndex: i + 1, weight: '', reps: '', done: false });
+    }
+  }
+
+  return { setLogs: result, hasDistinctSets };
 }
 
 export function buildInitialLogs(): Record<string, ExerciseLog> {
@@ -374,12 +484,9 @@ export function computeGlobalStats(
     };
   });
 
-  const kneeScores = biometrics.map((b) => toNumeric(b.kneePain)).filter((n) => n > 0 || bHasKnee(biometrics, n));
-  // Better knee extraction:
   const validKnees = biometrics
     .filter((b) => b.kneePain !== '' && !Number.isNaN(Number(String(b.kneePain).replace(',', '.'))))
     .map((b) => toNumeric(b.kneePain));
-  void kneeScores;
 
   const avgKneePain =
     validKnees.length > 0
@@ -403,10 +510,6 @@ export function computeGlobalStats(
     avgKneePain,
     weeklyStats,
   };
-}
-
-function bHasKnee(_b: BiometricEntry[], _n: number): boolean {
-  return false;
 }
 
 export interface MuscleVolumeStat {

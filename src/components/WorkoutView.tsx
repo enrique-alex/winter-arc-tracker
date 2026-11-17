@@ -6,7 +6,6 @@ import { triggerHapticTap } from '../utils/audio';
 import {
   applyOsgoodKneeRule,
   computeExerciseTonnage,
-  parseRepsRange,
 } from '../utils/calculations';
 import { ExerciseCard } from './ExerciseCard';
 import { GuidedRoutineModal } from './GuidedRoutineModal';
@@ -60,6 +59,8 @@ export function WorkoutView({
     if (log.done) {
       sessionExDone++;
       sessionSetsDone += log.sets;
+    } else if (log.usePerSet) {
+      sessionSetsDone += log.setLogs.filter((s) => s.done).length;
     }
     sessionTonnage += computeExerciseTonnage(log);
   });
@@ -281,8 +282,6 @@ export function WorkoutView({
               allLogs={logs}
               kneeScore={workout.routineType === 'knee' ? kneeScore : 0}
               onUpdateLog={(next) => {
-                // Ensure reps target fallback is sane
-                void parseRepsRange;
                 onUpdateLog(key, next);
               }}
               onStartRestTimer={onStartRestTimer}

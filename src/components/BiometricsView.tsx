@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { CloudUpload, Droplets, HeartPulse, Ruler, Scale } from 'lucide-react';
 import type { BiometricEntry } from '../types/workout';
 import { triggerHapticTap } from '../utils/audio';
-import { applyOsgoodKneeRule, toNumeric } from '../utils/calculations';
+import { applyOsgoodKneeRule, sanitizeDecimalInput, toNumeric } from '../utils/calculations';
 import { BiometricsTrendChart } from './Charts';
 
 interface BiometricsViewProps {
@@ -147,12 +147,11 @@ export function BiometricsView({
               Poids à jeun (kg)
             </label>
             <input
-              type="number"
+              type="text"
               inputMode="decimal"
-              step="0.1"
               placeholder="ex: 82.8"
               value={current.weight}
-              onChange={(e) => onUpdateEntry(selectedIdx, { weight: e.target.value })}
+              onChange={(e) => onUpdateEntry(selectedIdx, { weight: sanitizeDecimalInput(e.target.value) })}
               className="field-input mono"
             />
           </div>
@@ -162,12 +161,11 @@ export function BiometricsView({
               Taille Nombril (cm)
             </label>
             <input
-              type="number"
+              type="text"
               inputMode="decimal"
-              step="0.5"
               placeholder="ex: 84.5"
               value={current.waist}
-              onChange={(e) => onUpdateEntry(selectedIdx, { waist: e.target.value })}
+              onChange={(e) => onUpdateEntry(selectedIdx, { waist: sanitizeDecimalInput(e.target.value) })}
               className="field-input mono"
             />
           </div>
@@ -179,12 +177,11 @@ export function BiometricsView({
               <Ruler size={12} /> Poitrine (cm)
             </label>
             <input
-              type="number"
+              type="text"
               inputMode="decimal"
-              step="0.5"
               placeholder="104"
               value={current.chest}
-              onChange={(e) => onUpdateEntry(selectedIdx, { chest: e.target.value })}
+              onChange={(e) => onUpdateEntry(selectedIdx, { chest: sanitizeDecimalInput(e.target.value) })}
               className="field-input mono"
             />
           </div>
@@ -193,12 +190,11 @@ export function BiometricsView({
               Bras (cm)
             </label>
             <input
-              type="number"
+              type="text"
               inputMode="decimal"
-              step="0.1"
               placeholder="39.2"
               value={current.arm}
-              onChange={(e) => onUpdateEntry(selectedIdx, { arm: e.target.value })}
+              onChange={(e) => onUpdateEntry(selectedIdx, { arm: sanitizeDecimalInput(e.target.value) })}
               className="field-input mono"
             />
           </div>
@@ -207,12 +203,11 @@ export function BiometricsView({
               Cuisse (cm)
             </label>
             <input
-              type="number"
+              type="text"
               inputMode="decimal"
-              step="0.5"
               placeholder="59.5"
               value={current.thigh}
-              onChange={(e) => onUpdateEntry(selectedIdx, { thigh: e.target.value })}
+              onChange={(e) => onUpdateEntry(selectedIdx, { thigh: sanitizeDecimalInput(e.target.value) })}
               className="field-input mono"
             />
           </div>

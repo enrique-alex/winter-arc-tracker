@@ -3,13 +3,18 @@ import { BASE_WORKOUTS } from '../data/program';
 import {
   aggregateHybridSets,
   applyOsgoodKneeRule,
+  buildDefaultSetLogs,
   buildInitialBiometrics,
   buildInitialLogs,
   computeEpley1RM,
   computeExerciseTonnage,
   computeGlobalStats,
   computeProgressiveOverloadSuggestion,
+  normalizeRpeValue,
   parseRepsRange,
+  parseSheetNoteToSets,
+  sanitizeDecimalInput,
+  sanitizeIntegerInput,
 } from './calculations';
 
 describe('Winter Arc Calculations Engine', () => {
@@ -109,5 +114,65 @@ describe('Winter Arc Calculations Engine', () => {
     expect(parseRepsRange('8-10')).toEqual({ min: 8, max: 10, isTimed: false, isSuperset: false });
     expect(parseRepsRange('40-45s')).toEqual({ min: 40, max: 45, isTimed: true, isSuperset: false });
     expect(parseRepsRange('12 + 12')).toEqual({ min: 12, max: 12, isTimed: false, isSuperset: true });
+  });
+
+  it('sanitizes French iOS comma decimal inputs and integer inputs cleanly', () => {
+    expect(sanitizeDecimalInput('12,5')).toBe('12.5');
+    expect(sanitizeDecimalInput('12,')).toBe('12.');
+    expect(sanitizeDecimalInput('82..456kg')).toBe('82.45');
+    expect(sanitizeDecimalInput('0')).toBe('0');
+    expect(sanitizeIntegerInput('12a4')).toBe('124');
+  });
+
+  it('preserves explicit zero bodyweight in buildDefaultSetLogs', () => {
+    const zeroSets = buildDefaultSetLogs(4, '0', '10');
+    expect(zeroSets).toHaveLength(4);
+    expect(zeroSets[0].weight).toBe('0');
+    expect(zeroSets[0].reps).toBe('10');
+
+    const emptySets = buildDefaultSetLogs(4, '', '');
+    expect(emptySets[0].weight).toBe('');
+    expect(emptySets[0].reps).toBe('');
+  });
+
+  it('rescues Google Sheets Date-corrupted RPE strings and French comma RPEs', () => {
+    expect(normalizeRpeValue('8,5')).toBe('8.5');
+    expect(normalizeRpeValue('8.5')).toBe('8.5');
+    expect(normalizeRpeValue('Fri May 08 2026 00:00:00 GMT+0200 (heure d’été d’Europe centrale)')).toBe('8.5');
+    expect(normalizeRpeValue('Thu May 07 2026 00:00:00 GMT+0000 (UTC)')).toBe('7.5');
+    expect(normalizeRpeValue('2026-05-09T00:00:00.000Z')).toBe('9.5');
+    expect(normalizeRpeValue('46150')).toBe('');
+  });
+
+  it('reconstructs per-set logs faithfully from Google Sheet Séries note', () => {
+    const tractions = parseSheetNoteToSets(
+      'Séries: 1×10 / 1×8 / 1×6 / 1×6 (Total: 30 kg | 1RM est: 1.3 kg)',
+      4,
+      true
+    );
+    expect(tractions).not.toBeNull();
+    expect(tractions?.hasDistinctSets).toBe(true);
+    expect(tractions?.setLogs.map((s) => `${s.weight}x${s.reps}`)).toEqual([
+      '1x10',
+      '1x8',
+      '1x6',
+      '1x6',
+    ]);
+    expect(tractions?.setLogs.every((s) => s.done)).toBe(true);
+
+    const uniform = parseSheetNoteToSets('Séries: 26×10 / 26×10 / 26×10 / 26×10 (Total: 1040 kg)', 4, true);
+    expect(uniform?.hasDistinctSets).toBe(false);
+
+    const isometric = parseSheetNoteToSets('Séries: 45 / 40 / 40 (Total: 0 kg)', 3, true);
+    expect(isometric?.hasDistinctSets).toBe(true);
+    expect(isometric?.setLogs.map((s) => s.reps)).toEqual(['45', '40', '40']);
+
+    const partial = parseSheetNoteToSets('Séries: 30×12 / 30×12', 4, false);
+    expect(partial?.hasDistinctSets).toBe(true);
+    expect(partial?.setLogs).toHaveLength(4);
+    expect(partial?.setLogs[3]).toEqual({ setIndex: 4, weight: '', reps: '', done: false });
+
+    expect(parseSheetNoteToSets('', 4, true)).toBeNull();
+    expect(parseSheetNoteToSets('Note libre sans séries', 4, true)).toBeNull();
   });
 });

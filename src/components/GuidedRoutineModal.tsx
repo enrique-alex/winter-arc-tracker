@@ -85,39 +85,63 @@ export function GuidedRoutineModal({ routineType, onClose }: GuidedRoutineModalP
   const [secondsLeft, setSecondsLeft] = useState(steps[0].durationSeconds);
   const [running, setRunning] = useState(true);
   const [completed, setCompleted] = useState(false);
+  const [targetEndMs, setTargetEndMs] = useState<number | null>(() => Date.now() + steps[0].durationSeconds * 1000);
 
   const currentStep = steps[stepIdx];
 
   useEffect(() => {
-    if (!running || completed) return;
-    const id = window.setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          playTimerFinishedChime();
-          if (stepIdx < steps.length - 1) {
-            const next = stepIdx + 1;
-            setStepIdx(next);
-            return steps[next].durationSeconds;
-          }
+    if (!running || completed || !targetEndMs) return;
+    const syncTick = () => {
+      const left = Math.max(0, Math.ceil((targetEndMs - Date.now()) / 1000));
+      if (left <= 0) {
+        playTimerFinishedChime();
+        if (stepIdx < steps.length - 1) {
+          const next = stepIdx + 1;
+          const nextDur = steps[next].durationSeconds;
+          setStepIdx(next);
+          setSecondsLeft(nextDur);
+          setTargetEndMs(Date.now() + nextDur * 1000);
+        } else {
+          setSecondsLeft(0);
           setCompleted(true);
           setRunning(false);
-          return 0;
+          setTargetEndMs(null);
         }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [running, completed, stepIdx, steps]);
+      } else {
+        setSecondsLeft(left);
+      }
+    };
+    const id = window.setInterval(syncTick, 300);
+    window.addEventListener('visibilitychange', syncTick);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('visibilitychange', syncTick);
+    };
+  }, [running, completed, stepIdx, steps, targetEndMs]);
+
+  const handleToggleRun = () => {
+    triggerHapticTap();
+    if (running) {
+      setRunning(false);
+      setTargetEndMs(null);
+    } else {
+      setRunning(true);
+      setTargetEndMs(Date.now() + secondsLeft * 1000);
+    }
+  };
 
   const handleNext = () => {
     triggerHapticTap();
     if (stepIdx < steps.length - 1) {
       const next = stepIdx + 1;
+      const nextDur = steps[next].durationSeconds;
       setStepIdx(next);
-      setSecondsLeft(steps[next].durationSeconds);
+      setSecondsLeft(nextDur);
+      setTargetEndMs(running ? Date.now() + nextDur * 1000 : null);
     } else {
       setCompleted(true);
       setRunning(false);
+      setTargetEndMs(null);
     }
   };
 
@@ -204,7 +228,7 @@ export function GuidedRoutineModal({ routineType, onClose }: GuidedRoutineModalP
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
               <button
                 type="button"
-                onClick={() => setRunning((r) => !r)}
+                onClick={handleToggleRun}
                 className="btn-secondary"
               >
                 {running ? <Pause size={16} /> : <Play size={16} />}

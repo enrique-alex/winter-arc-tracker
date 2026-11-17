@@ -10,15 +10,18 @@ import {
   Sparkles,
   TrendingUp,
 } from 'lucide-react';
-import type { ExerciseLog, ExerciseTemplate, WeekId } from '../types/workout';
+import type { ExerciseLog, ExerciseTemplate, SetEntry, WeekId } from '../types/workout';
 import { triggerHapticTap } from '../utils/audio';
 import {
+  aggregateHybridSets,
   applyOsgoodKneeRule,
   buildDefaultSetLogs,
   computeEpley1RM,
   computeExerciseTonnage,
   computeProgressiveOverloadSuggestion,
   parseRepsRange,
+  sanitizeDecimalInput,
+  sanitizeIntegerInput,
   toNumeric,
 } from '../utils/calculations';
 
@@ -75,6 +78,7 @@ export function ExerciseCard({
       ...log,
       actualWeight: String(next),
       status: log.done ? 'FAIT' : 'EN COURS',
+      sheetNote: undefined,
       updatedAt: new Date().toISOString(),
     });
   };
@@ -87,6 +91,7 @@ export function ExerciseCard({
       ...log,
       actualReps: String(next),
       status: log.done ? 'FAIT' : 'EN COURS',
+      sheetNote: undefined,
       updatedAt: new Date().toISOString(),
     });
   };
@@ -95,29 +100,53 @@ export function ExerciseCard({
     triggerHapticTap();
     const nextDone = !log.done;
 
-    // Auto-fill target defaults if user taps validate quickly
-    const filledWeight =
+    const fallbackWeight =
       log.actualWeight !== ''
         ? log.actualWeight
         : effectiveTargetWeight > 0
         ? String(effectiveTargetWeight)
         : '';
-    const filledReps = log.actualReps !== '' ? log.actualReps : String(parsedReps.max);
+    const fallbackReps = log.actualReps !== '' ? log.actualReps : String(parsedReps.max);
 
-    const nextSetLogs = log.setLogs.map((s) => ({
-      ...s,
-      weight: s.weight || filledWeight,
-      reps: s.reps || filledReps,
-      done: nextDone,
-    }));
+    let nextSetLogs: SetEntry[];
+    if (!log.usePerSet) {
+      nextSetLogs = buildDefaultSetLogs(log.sets, fallbackWeight, nextDone ? fallbackReps : log.actualReps).map((s) => ({
+        ...s,
+        done: nextDone,
+      }));
+    } else {
+      nextSetLogs = log.setLogs.map((s) => ({
+        ...s,
+        weight: s.weight !== '' ? s.weight : fallbackWeight,
+        reps: s.reps !== '' ? s.reps : fallbackReps,
+        done: nextDone,
+      }));
+    }
+
+    let nextActualWeight = fallbackWeight;
+    let nextActualReps = fallbackReps;
+    let nextSheetNote = log.sheetNote;
+
+    if (log.usePerSet) {
+      let best1RM = 0;
+      nextSetLogs.forEach((s) => {
+        const rm = computeEpley1RM(toNumeric(s.weight), toNumeric(s.reps));
+        if (rm > best1RM) best1RM = rm;
+      });
+      const agg = aggregateHybridSets(nextSetLogs, log.sets, best1RM);
+      if (agg.actualWeight !== '') nextActualWeight = agg.actualWeight;
+      if (agg.actualReps !== '') nextActualReps = agg.actualReps;
+      nextSheetNote = agg.sheetNote;
+    }
 
     onUpdateLog({
       ...log,
-      actualWeight: filledWeight,
-      actualReps: filledReps,
+      actualWeight: nextActualWeight,
+      actualReps: nextActualReps,
       done: nextDone,
       status: nextDone ? 'FAIT' : 'À FAIRE',
       setLogs: nextSetLogs,
+      sheetNote: nextSheetNote,
       updatedAt: new Date().toISOString(),
     });
 
@@ -129,19 +158,32 @@ export function ExerciseCard({
   const togglePerSetMode = () => {
     triggerHapticTap();
     const nextPerSet = !log.usePerSet;
+    const rapidWeight =
+      log.actualWeight !== ''
+        ? log.actualWeight
+        : effectiveTargetWeight > 0
+        ? String(effectiveTargetWeight)
+        : '';
+    const rapidReps = log.actualReps !== '' ? log.actualReps : String(parsedReps.max);
+
     let nextSets = log.setLogs;
     if (!nextSets || nextSets.length !== log.sets) {
-      nextSets = buildDefaultSetLogs(
-        log.sets,
-        log.actualWeight || (effectiveTargetWeight > 0 ? effectiveTargetWeight : ''),
-        log.actualReps || parsedReps.max
-      );
+      nextSets = buildDefaultSetLogs(log.sets, rapidWeight, rapidReps);
     } else if (nextPerSet) {
-      nextSets = nextSets.map((s) => ({
-        ...s,
-        weight: s.weight || log.actualWeight || (effectiveTargetWeight > 0 ? String(effectiveTargetWeight) : ''),
-        reps: s.reps || log.actualReps || String(parsedReps.max),
-      }));
+      const hasCustomSets = nextSets.some((s) => s.done || toNumeric(s.reps) > 0);
+      nextSets = nextSets.map((s) =>
+        hasCustomSets
+          ? {
+              ...s,
+              weight: s.weight !== '' ? s.weight : rapidWeight,
+              reps: s.reps !== '' ? s.reps : rapidReps,
+            }
+          : {
+              ...s,
+              weight: rapidWeight,
+              reps: rapidReps,
+            }
+      );
     }
     onUpdateLog({
       ...log,
@@ -151,23 +193,47 @@ export function ExerciseCard({
   };
 
   const updateSingleSet = (idx: number, patch: Partial<{ weight: string; reps: string; done: boolean }>) => {
-    const nextSets = log.setLogs.map((s, i) => (i === idx ? { ...s, ...patch } : s));
+    const nextSets = log.setLogs.map((s, i) => {
+      if (i !== idx) return s;
+      const updated = { ...s, ...patch };
+      if (patch.done === true && updated.reps === '') {
+        updated.reps = log.actualReps || String(parsedReps.max);
+      }
+      if (patch.done === true && updated.weight === '' && (log.actualWeight !== '' || effectiveTargetWeight > 0)) {
+        updated.weight = log.actualWeight !== '' ? log.actualWeight : String(effectiveTargetWeight);
+      }
+      return updated;
+    });
     const allSetsDone = nextSets.every((s) => s.done);
     const anySetDone = nextSets.some((s) => s.done);
 
-    // Sync weighted summary back into actualWeight / actualReps
-    const active = nextSets.filter((s) => s.done || (toNumeric(s.reps) > 0 && toNumeric(s.weight) > 0));
+    const active = nextSets.filter((s) => s.done || toNumeric(s.reps) > 0);
     let nextW = log.actualWeight;
     let nextR = log.actualReps;
+    let nextNote = log.sheetNote;
+
     if (active.length > 0) {
       const totReps = active.reduce((a, s) => a + toNumeric(s.reps), 0);
       const totTon = active.reduce((a, s) => a + toNumeric(s.weight) * toNumeric(s.reps), 0);
+      const hasExplicitZeroWeight = active.some((s) => s.weight === '0');
       if (totReps > 0) {
         nextR = String(Math.round((totReps / log.sets) * 10) / 10);
         if (totTon > 0) {
           nextW = String(Math.round((totTon / totReps) * 10) / 10);
+        } else if (hasExplicitZeroWeight) {
+          nextW = '0';
         }
       }
+      let best1RM = 0;
+      nextSets.forEach((s) => {
+        const rm = computeEpley1RM(toNumeric(s.weight), toNumeric(s.reps));
+        if (rm > best1RM) best1RM = rm;
+      });
+      nextNote = aggregateHybridSets(nextSets, log.sets, best1RM).sheetNote;
+    } else {
+      nextW = '';
+      nextR = '';
+      nextNote = '';
     }
 
     onUpdateLog({
@@ -176,7 +242,8 @@ export function ExerciseCard({
       actualWeight: nextW,
       actualReps: nextR,
       done: allSetsDone,
-      status: allSetsDone ? 'FAIT' : anySetDone ? 'EN COURS' : log.status,
+      status: allSetsDone ? 'FAIT' : anySetDone || active.length > 0 ? 'EN COURS' : 'À FAIRE',
+      sheetNote: nextNote,
       updatedAt: new Date().toISOString(),
     });
 
@@ -421,7 +488,13 @@ export function ExerciseCard({
                   type="button"
                   onClick={() => {
                     triggerHapticTap();
-                    onUpdateLog({ ...log, actualWeight: String(effectiveTargetWeight) });
+                    onUpdateLog({
+                      ...log,
+                      actualWeight: String(effectiveTargetWeight),
+                      status: log.done ? 'FAIT' : 'EN COURS',
+                      sheetNote: undefined,
+                      updatedAt: new Date().toISOString(),
+                    });
                   }}
                   style={{ fontSize: 10, color: '#fb923c', fontWeight: 800 }}
                 >
@@ -439,16 +512,16 @@ export function ExerciseCard({
                 −
               </button>
               <input
-                type="number"
+                type="text"
                 inputMode="decimal"
-                step="0.5"
                 placeholder={effectiveTargetWeight > 0 ? String(effectiveTargetWeight) : '0'}
                 value={log.actualWeight}
                 onChange={(e) =>
                   onUpdateLog({
                     ...log,
-                    actualWeight: e.target.value,
+                    actualWeight: sanitizeDecimalInput(e.target.value),
                     status: log.done ? 'FAIT' : 'EN COURS',
+                    sheetNote: undefined,
                     updatedAt: new Date().toISOString(),
                   })
                 }
@@ -473,7 +546,13 @@ export function ExerciseCard({
                 type="button"
                 onClick={() => {
                   triggerHapticTap();
-                  onUpdateLog({ ...log, actualReps: String(parsedReps.max) });
+                  onUpdateLog({
+                    ...log,
+                    actualReps: String(parsedReps.max),
+                    status: log.done ? 'FAIT' : 'EN COURS',
+                    sheetNote: undefined,
+                    updatedAt: new Date().toISOString(),
+                  });
                 }}
                 style={{ fontSize: 10, color: '#38bdf8', fontWeight: 800 }}
               >
@@ -490,15 +569,17 @@ export function ExerciseCard({
                 −
               </button>
               <input
-                type="number"
+                type="text"
                 inputMode="numeric"
+                pattern="[0-9]*"
                 placeholder={String(parsedReps.max)}
                 value={log.actualReps}
                 onChange={(e) =>
                   onUpdateLog({
                     ...log,
-                    actualReps: e.target.value,
+                    actualReps: sanitizeIntegerInput(e.target.value),
                     status: log.done ? 'FAIT' : 'EN COURS',
+                    sheetNote: undefined,
                     updatedAt: new Date().toISOString(),
                   })
                 }
@@ -540,20 +621,20 @@ export function ExerciseCard({
                 S{s.setIndex}
               </span>
               <input
-                type="number"
+                type="text"
                 inputMode="decimal"
-                step="0.5"
                 value={s.weight}
                 placeholder={effectiveTargetWeight > 0 ? String(effectiveTargetWeight) : '0'}
-                onChange={(e) => updateSingleSet(idx, { weight: e.target.value })}
+                onChange={(e) => updateSingleSet(idx, { weight: sanitizeDecimalInput(e.target.value) })}
                 className="perset-input"
               />
               <input
-                type="number"
+                type="text"
                 inputMode="numeric"
+                pattern="[0-9]*"
                 value={s.reps}
                 placeholder={String(parsedReps.max)}
-                onChange={(e) => updateSingleSet(idx, { reps: e.target.value })}
+                onChange={(e) => updateSingleSet(idx, { reps: sanitizeIntegerInput(e.target.value) })}
                 className="perset-input"
               />
               <button

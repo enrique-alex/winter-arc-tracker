@@ -98,6 +98,7 @@ export interface BiometricEntry {
 
 export interface SyncSettings {
   scriptUrl: string;
+  sheetUrl?: string;
   pin: string;
   autoSync: boolean;
   lastSyncedAt?: string;

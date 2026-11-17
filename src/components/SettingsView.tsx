@@ -10,10 +10,10 @@ import {
   KeyRound,
   Link2,
   RefreshCw,
+  ShieldAlert,
   Trash2,
 } from 'lucide-react';
 import appsScriptCode from '../../apps-script/Code.gs?raw';
-import { SPREADSHEET_URL } from '../data/program';
 import { pingSheetsBridge } from '../services/sheetsSync';
 import { exportBackupJSON, exportWorkoutsCSV } from '../services/storage';
 import type { AppState, SyncSettings } from '../types/workout';
@@ -21,6 +21,8 @@ import { triggerHapticTap } from '../utils/audio';
 
 interface SettingsViewProps {
   state: AppState;
+  remoteDefaultPinWarn: boolean;
+  onPinCheckResult: (isDefault: boolean) => void;
   onUpdateSyncSettings: (patch: Partial<SyncSettings>) => void;
   onPullFromSheets: () => Promise<void>;
   onPushToSheets: () => Promise<void>;
@@ -32,6 +34,8 @@ interface SettingsViewProps {
 
 export function SettingsView({
   state,
+  remoteDefaultPinWarn,
+  onPinCheckResult,
   onUpdateSyncSettings,
   onPullFromSheets,
   onPushToSheets,
@@ -44,13 +48,21 @@ export function SettingsView({
   const [copiedCode, setCopiedCode] = useState(false);
   const [showCodeBox, setShowCodeBox] = useState(false);
 
+  const pinTrimmed = state.syncSettings.pin.trim();
+  const isWeakOrDefaultPin =
+    pinTrimmed === '2026' || pinTrimmed.length < 6 || remoteDefaultPinWarn;
+
   const handleTestPing = async () => {
     triggerHapticTap();
     setTestingPing(true);
     try {
       const res = await pingSheetsBridge(state.syncSettings);
       if (res.status === 'ok') {
+        if (typeof res.pinIsDefault === 'boolean') {
+          onPinCheckResult(res.pinIsDefault);
+        }
         onUpdateSyncSettings({
+          sheetUrl: res.spreadsheetUrl ?? state.syncSettings.sheetUrl,
           lastSyncStatus: 'ok',
           lastSyncMessage: res.spreadsheetName
             ? `Connecté à « ${res.spreadsheetName} »`
@@ -107,31 +119,57 @@ export function SettingsView({
 
   return (
     <div className="section-stack">
-      {/* Direct Link to Google Sheet */}
+      {/* Direct Link to Google Sheet (loaded post-auth to keep Sheet ID out of public GitHub) */}
       <section className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-        <div>
-          <div className="badge badge-emerald" style={{ marginBottom: 6 }}>Base Cloud Active</div>
+        <div style={{ flex: 1, minWidth: 200 }}>
+          <div className="badge badge-emerald" style={{ marginBottom: 6 }}>Base Cloud Privée</div>
           <h2 style={{ margin: 0, fontSize: 15, fontWeight: 800 }}>Google Sheet Phase 3 Winter Arc</h2>
           <p style={{ margin: '3px 0 0', fontSize: 12, color: '#94a3b8' }}>
-            Ton tableau de bord complet reste consultable à tout moment sur Google Sheets.
+            {state.syncSettings.sheetUrl
+              ? 'Ton tableau de bord est lié localement (pense à laisser le partage Drive en mode « Restreint »).'
+              : 'Lance « Tester connexion » ou « Importer du Sheet » ci-dessous pour lier ton raccourci Google Sheet privé.'}
           </p>
         </div>
-        <a
-          href={SPREADSHEET_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="btn-secondary"
-          style={{ textDecoration: 'none' }}
-        >
-          Ouvrir le Google Sheet <ExternalLink size={15} />
-        </a>
+        {state.syncSettings.sheetUrl && (
+          <a
+            href={state.syncSettings.sheetUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn-secondary"
+            style={{ textDecoration: 'none' }}
+          >
+            Ouvrir le Google Sheet <ExternalLink size={15} />
+          </a>
+        )}
       </section>
+
+      {/* PIN Security Warning Banner */}
+      {isWeakOrDefaultPin && (
+        <section
+          className="card"
+          style={{
+            background: 'rgba(245, 158, 11, 0.1)',
+            borderColor: 'rgba(245, 158, 11, 0.45)',
+            display: 'flex',
+            gap: 10,
+            alignItems: 'flex-start',
+          }}
+        >
+          <ShieldAlert size={20} color="#fbbf24" style={{ flexShrink: 0, marginTop: 2 }} />
+          <div style={{ fontSize: 12, color: '#fde68a', lineHeight: 1.5 }}>
+            <strong>Recommandation Sécurité :</strong>{' '}
+            {pinTrimmed === '2026' || remoteDefaultPinWarn
+              ? 'Tu utilises encore le PIN public « 2026 ». Dans Apps Script (Paramètres du projet ➔ Propriétés du script), ajoute WINTER_ARC_PIN avec un code perso (6+ caractères), puis saisis-le ci-dessous.'
+              : 'Choisis un code PIN d’au moins 6 chiffres/caractères pour renforcer la protection.'}
+          </div>
+        </section>
+      )}
 
       {/* Google Apps Script Sync Wizard */}
       <section className="card section-stack">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <h2 style={{ margin: 0, fontSize: 16, fontWeight: 900, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Link2 size={18} color="#fb923c" /> Synchro Temps Réel Google Sheets
+            <Link2 size={18} color="#fb923c" /> Synchro Sécurisée Google Sheets
           </h2>
           {state.pendingQueue.length > 0 && (
             <span className="badge badge-amber mono">
@@ -143,7 +181,7 @@ export function SettingsView({
         <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 10 }}>
           <div>
             <label style={{ display: 'block', fontSize: 11.5, fontWeight: 700, color: '#cbd5e1', marginBottom: 4 }}>
-              URL de l’application web Google Apps Script
+              URL de l’application web Google Apps Script (HTTPS)
             </label>
             <input
               type="url"
@@ -162,7 +200,7 @@ export function SettingsView({
               </label>
               <input
                 type="password"
-                inputMode="numeric"
+                autoComplete="off"
                 value={state.syncSettings.pin}
                 onChange={(e) => onUpdateSyncSettings({ pin: e.target.value })}
                 className="field-input mono"
@@ -236,9 +274,13 @@ export function SettingsView({
             style={{ minHeight: 44 }}
           >
             <CloudUpload size={16} />
-            Envoyer vers Sheet
+            Tout envoyer au Sheet
           </button>
         </div>
+
+        <p style={{ margin: 0, fontSize: 11.5, color: '#94a3b8', lineHeight: 1.45 }}>
+          📱 <strong>Astuce multi-appareil / iOS :</strong> Safari et l’icône « Écran d’accueil » isolent leurs stockages locaux. Utilise <strong>Importer du Sheet</strong> si tu ouvres l’app depuis un autre navigateur.
+        </p>
 
         {/* Setup Guide */}
         <div
@@ -252,7 +294,7 @@ export function SettingsView({
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
             <strong style={{ fontSize: 13, color: '#fb923c' }}>
-              Guide express (1 seule fois, 2 minutes) :
+              Mise à jour / Installation Code.gs (v2 sécurisée) :
             </strong>
             <button type="button" onClick={handleCopyCode} className="btn-secondary" style={{ minHeight: 34, fontSize: 11.5, padding: '0 10px' }}>
               {copiedCode ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
@@ -261,10 +303,9 @@ export function SettingsView({
           </div>
           <ol style={{ margin: 0, paddingLeft: 18, fontSize: 12, color: '#cbd5e1', lineHeight: 1.65 }}>
             <li>Ouvre ton Google Sheet puis clique sur <strong>Extensions ➔ Apps Script</strong>.</li>
-            <li>Supprime le texte par défaut, colle le contenu de <strong>Code.gs</strong> (bouton ci-dessus) et enregistre (<code className="mono">Ctrl+S</code>).</li>
-            <li>Clique sur <strong>Déployer ➔ Nouveau déploiement ➔ Application Web</strong>.</li>
-            <li>Choisis <em>Exécuter en tant que : Moi</em> et <em>Qui a accès : Tout le monde</em>, puis valide.</li>
-            <li>Copie l’URL <code className="mono">.../exec</code> obtenue et colle-la dans le champ ci-dessus (PIN par défaut : <code className="mono">2026</code>).</li>
+            <li>Remplace tout le code par le nouveau <strong>Code.gs</strong> (bouton ci-dessus) et enregistre (<code className="mono">Ctrl+S</code>).</li>
+            <li>Dans <strong>Paramètres du projet ➔ Propriétés du script</strong>, ajoute <code className="mono">WINTER_ARC_PIN</code> avec ton code secret perso.</li>
+            <li>Clique sur <strong>Déployer ➔ Gérer les déploiements ➔ Modifier (crayon) ➔ Version : Nouvelle version ➔ Déployer</strong> (ton URL <code className="mono">.../exec</code> reste identique).</li>
           </ol>
 
           <button

@@ -1,14 +1,83 @@
 import { BASE_WORKOUTS, WEEKS_META } from '../data/program';
-import type { AppState, BiometricEntry, ExerciseLog } from '../types/workout';
+import type { AppState, BiometricEntry, ExerciseLog, SetEntry } from '../types/workout';
 import {
   buildDefaultSetLogs,
   buildInitialBiometrics,
   buildInitialLogs,
   computeExerciseTonnage,
   getSmartDefaultTarget,
+  normalizeRpeValue,
 } from '../utils/calculations';
 
 const STORAGE_KEY = 'winter_arc_phase3_pwa_v1';
+
+const VALID_STATUSES = new Set(['À FAIRE', 'EN COURS', 'FAIT', 'SAUTÉ']);
+const VALID_TABS = new Set(['workout', 'overview', 'biometrics', 'settings']);
+const VALID_WEEKS = new Set(WEEKS_META.map((w) => w.id));
+
+function sanitizeSetLogs(rawSets: unknown, fallbackSets: SetEntry[]): SetEntry[] {
+  if (!Array.isArray(rawSets) || rawSets.length === 0) return fallbackSets;
+  return rawSets.slice(0, 10).map((s, idx) => {
+    const obj = s && typeof s === 'object' ? (s as Record<string, unknown>) : {};
+    return {
+      setIndex: idx + 1,
+      weight: typeof obj.weight === 'string' || typeof obj.weight === 'number' ? String(obj.weight).slice(0, 12) : '',
+      reps: typeof obj.reps === 'string' || typeof obj.reps === 'number' ? String(obj.reps).slice(0, 8) : '',
+      done: Boolean(obj.done),
+    };
+  });
+}
+
+function sanitizeExerciseLog(raw: unknown, base: ExerciseLog): ExerciseLog {
+  if (!raw || typeof raw !== 'object') return base;
+  const obj = raw as Record<string, unknown>;
+  const statusStr = typeof obj.status === 'string' && VALID_STATUSES.has(obj.status)
+    ? (obj.status as ExerciseLog['status'])
+    : base.status;
+  return {
+    ...base,
+    actualWeight:
+      typeof obj.actualWeight === 'string' || typeof obj.actualWeight === 'number'
+        ? String(obj.actualWeight).slice(0, 12)
+        : base.actualWeight,
+    actualReps:
+      typeof obj.actualReps === 'string' || typeof obj.actualReps === 'number'
+        ? String(obj.actualReps).slice(0, 12)
+        : base.actualReps,
+    actualRpe: normalizeRpeValue(
+      typeof obj.actualRpe === 'string' || typeof obj.actualRpe === 'number' ? obj.actualRpe : base.actualRpe
+    ),
+    status: statusStr,
+    done: statusStr === 'FAIT' || Boolean(obj.done),
+    usePerSet: Boolean(obj.usePerSet),
+    setLogs: sanitizeSetLogs(obj.setLogs, base.setLogs),
+    sheetNote: typeof obj.sheetNote === 'string' ? obj.sheetNote.slice(0, 600) : base.sheetNote,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt.slice(0, 40) : base.updatedAt,
+  };
+}
+
+function sanitizeBiometricEntry(raw: unknown, base: BiometricEntry): BiometricEntry {
+  if (!raw || typeof raw !== 'object') return base;
+  const obj = raw as Record<string, unknown>;
+  const str = (k: keyof BiometricEntry, maxLen = 20) => {
+    const val = obj[k];
+    return typeof val === 'string' || typeof val === 'number' ? String(val).slice(0, maxLen) : String(base[k] ?? '');
+  };
+  return {
+    ...base,
+    date: str('date', 20),
+    weight: str('weight', 12),
+    waist: str('waist', 12),
+    chest: str('chest', 12),
+    arm: str('arm', 12),
+    thigh: str('thigh', 12),
+    kneePain: str('kneePain', 8),
+    lumbarPain: str('lumbarPain', 8),
+    nutritionAdherence: str('nutritionAdherence', 8),
+    creatineWater: typeof obj.creatineWater === 'boolean' ? obj.creatineWater : base.creatineWater,
+    notes: str('notes', 800),
+  };
+}
 
 export function getDefaultAppState(): AppState {
   const logs = buildInitialLogs();
@@ -22,6 +91,7 @@ export function getDefaultAppState(): AppState {
     sessionKneeCheck: {},
     syncSettings: {
       scriptUrl: '',
+      sheetUrl: '',
       pin: '2026',
       autoSync: true,
       lastSyncStatus: 'idle',
@@ -37,42 +107,126 @@ export function loadAppState(): AppState {
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<AppState>;
     const mergedLogs: Record<string, ExerciseLog> = { ...fallback.logs };
-    if (parsed.logs) {
-      Object.keys(parsed.logs).forEach((k) => {
-        if (mergedLogs[k]) {
-          mergedLogs[k] = {
-            ...mergedLogs[k],
-            ...parsed.logs![k],
-            setLogs:
-              parsed.logs![k].setLogs && parsed.logs![k].setLogs.length > 0
-                ? parsed.logs![k].setLogs
-                : mergedLogs[k].setLogs,
-          };
+
+    if (parsed.logs && typeof parsed.logs === 'object') {
+      for (const k of Object.keys(mergedLogs)) {
+        if (Object.prototype.hasOwnProperty.call(parsed.logs, k)) {
+          mergedLogs[k] = sanitizeExerciseLog(parsed.logs[k], mergedLogs[k]);
         }
-      });
+      }
     }
 
     const mergedBio: BiometricEntry[] = fallback.biometrics.map((b, idx) =>
-      parsed.biometrics && parsed.biometrics[idx] ? { ...b, ...parsed.biometrics[idx] } : b
+      Array.isArray(parsed.biometrics) && parsed.biometrics[idx]
+        ? sanitizeBiometricEntry(parsed.biometrics[idx], b)
+        : b
     );
+
+    const safeKneeCheck: Record<string, number> = {};
+    if (parsed.sessionKneeCheck && typeof parsed.sessionKneeCheck === 'object') {
+      for (const [k, v] of Object.entries(parsed.sessionKneeCheck)) {
+        if (/^S(1[7-9]|2[0-4])_[0-3]$/.test(k) && typeof v === 'number' && Number.isFinite(v)) {
+          safeKneeCheck[k] = Math.max(0, Math.min(10, Math.round(v)));
+        }
+      }
+    }
+
+    const rawSync =
+      parsed.syncSettings && typeof parsed.syncSettings === 'object'
+        ? (parsed.syncSettings as unknown as Record<string, unknown>)
+        : {};
+    const syncStatusRaw = rawSync.lastSyncStatus;
+    const validSyncStatus =
+      syncStatusRaw === 'idle' || syncStatusRaw === 'syncing' || syncStatusRaw === 'ok' || syncStatusRaw === 'error'
+        ? syncStatusRaw
+        : fallback.syncSettings.lastSyncStatus;
 
     const smart = getSmartDefaultTarget(mergedLogs);
 
     return {
-      activeTab: parsed.activeTab ?? 'workout',
-      selectedWeekId: parsed.selectedWeekId ?? smart.weekId,
+      activeTab:
+        typeof parsed.activeTab === 'string' && VALID_TABS.has(parsed.activeTab)
+          ? parsed.activeTab
+          : 'workout',
+      selectedWeekId:
+        typeof parsed.selectedWeekId === 'string' && VALID_WEEKS.has(parsed.selectedWeekId)
+          ? parsed.selectedWeekId
+          : smart.weekId,
       selectedWorkoutIdx:
-        typeof parsed.selectedWorkoutIdx === 'number' ? parsed.selectedWorkoutIdx : smart.workoutIdx,
+        typeof parsed.selectedWorkoutIdx === 'number' &&
+        Number.isInteger(parsed.selectedWorkoutIdx) &&
+        parsed.selectedWorkoutIdx >= 0 &&
+        parsed.selectedWorkoutIdx <= 3
+          ? parsed.selectedWorkoutIdx
+          : smart.workoutIdx,
       logs: mergedLogs,
       biometrics: mergedBio,
-      sessionKneeCheck: parsed.sessionKneeCheck ?? {},
-      syncSettings: { ...fallback.syncSettings, ...(parsed.syncSettings ?? {}) },
-      pendingQueue: Array.isArray(parsed.pendingQueue) ? parsed.pendingQueue : [],
+      sessionKneeCheck: safeKneeCheck,
+      syncSettings: {
+        scriptUrl: typeof rawSync.scriptUrl === 'string' ? rawSync.scriptUrl.slice(0, 500) : fallback.syncSettings.scriptUrl,
+        sheetUrl: typeof rawSync.sheetUrl === 'string' ? rawSync.sheetUrl.slice(0, 500) : fallback.syncSettings.sheetUrl,
+        pin: typeof rawSync.pin === 'string' ? rawSync.pin.slice(0, 64) : fallback.syncSettings.pin,
+        autoSync: typeof rawSync.autoSync === 'boolean' ? rawSync.autoSync : fallback.syncSettings.autoSync,
+        lastSyncedAt: typeof rawSync.lastSyncedAt === 'string' ? rawSync.lastSyncedAt.slice(0, 64) : undefined,
+        lastSyncStatus: validSyncStatus,
+        lastSyncMessage:
+          typeof rawSync.lastSyncMessage === 'string' ? rawSync.lastSyncMessage.slice(0, 300) : undefined,
+      },
+      pendingQueue: Array.isArray(parsed.pendingQueue) ? parsed.pendingQueue.slice(-25) : [],
     };
   } catch (err) {
     console.warn('Impossible de charger les données locales:', err);
     return fallback;
   }
+}
+
+export function validateAndSanitizeBackupJSON(
+  raw: string,
+  currentLogs: Record<string, ExerciseLog>,
+  currentBiometrics: BiometricEntry[],
+  currentKneeCheck: Record<string, number>
+): {
+  logs: Record<string, ExerciseLog>;
+  biometrics: BiometricEntry[];
+  sessionKneeCheck: Record<string, number>;
+} {
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Format JSON invalide');
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (!obj.logs || typeof obj.logs !== 'object' || Array.isArray(obj.logs) || !Array.isArray(obj.biometrics)) {
+    throw new Error('Structure JSON invalide');
+  }
+
+  const nextLogs: Record<string, ExerciseLog> = { ...currentLogs };
+  const rawLogs = obj.logs as Record<string, unknown>;
+  for (const k of Object.keys(currentLogs)) {
+    if (Object.prototype.hasOwnProperty.call(rawLogs, k)) {
+      nextLogs[k] = sanitizeExerciseLog(rawLogs[k], currentLogs[k]);
+    }
+  }
+
+  const nextBio: BiometricEntry[] = currentBiometrics.map((b, idx) =>
+    obj.biometrics && Array.isArray(obj.biometrics) && obj.biometrics[idx]
+      ? sanitizeBiometricEntry(obj.biometrics[idx], b)
+      : b
+  );
+
+  const nextKnee: Record<string, number> = { ...currentKneeCheck };
+  if (obj.sessionKneeCheck && typeof obj.sessionKneeCheck === 'object' && !Array.isArray(obj.sessionKneeCheck)) {
+    for (const [k, v] of Object.entries(obj.sessionKneeCheck as Record<string, unknown>)) {
+      if (/^S(1[7-9]|2[0-4])_[0-3]$/.test(k) && typeof v === 'number' && Number.isFinite(v)) {
+        nextKnee[k] = Math.max(0, Math.min(10, Math.round(v)));
+      }
+    }
+  }
+
+  return {
+    logs: nextLogs,
+    biometrics: nextBio,
+    sessionKneeCheck: nextKnee,
+  };
 }
 
 export function saveAppState(state: AppState): void {
@@ -87,7 +241,6 @@ export function createDemoPopulatedState(current: AppState): AppState {
   const logs = buildInitialLogs();
   const biometrics = buildInitialBiometrics();
 
-  // Populate S17 complete + S18 partial so user sees live 1RM, overload hints & charts
   BASE_WORKOUTS.forEach((wo, wIdx) => {
     wo.exercises.forEach((ex, eIdx) => {
       const k17 = `S17_${wIdx}_${eIdx}`;
@@ -107,7 +260,6 @@ export function createDemoPopulatedState(current: AppState): AppState {
         updatedAt: new Date().toISOString(),
       };
 
-      // Also populate S18 Lundi & Mardi so charts show progression
       if (wIdx <= 1) {
         const k18 = `S18_${wIdx}_${eIdx}`;
         const w18 = logs[k18].targetWeight;
@@ -127,7 +279,6 @@ export function createDemoPopulatedState(current: AppState): AppState {
     });
   });
 
-  // Realistic biometrics S17-S19
   biometrics[0] = {
     ...biometrics[0],
     date: '2026-11-01',
@@ -181,6 +332,13 @@ export function exportBackupJSON(state: AppState): string {
   );
 }
 
+export function escapeCSVCell(val: string | number | undefined): string {
+  const s = String(val ?? '');
+  const trimmed = s.replace(/^\s+/, '');
+  const safe = trimmed.length > 0 && /^[=+\-@\t\r]/.test(trimmed) ? `'${s}` : s;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 export function exportWorkoutsCSV(logs: Record<string, ExerciseLog>): string {
   const headers = [
     'Semaine',
@@ -221,7 +379,7 @@ export function exportWorkoutsCSV(logs: Record<string, ExerciseLog>): string {
           String(tonnage),
           log.status,
           log.sheetNote ?? '',
-        ].map((v) => `"${String(v).replace(/"/g, '""')}"`);
+        ].map((v) => escapeCSVCell(v));
         rows.push(cols.join(';'));
       });
     });

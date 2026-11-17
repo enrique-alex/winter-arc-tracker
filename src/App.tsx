@@ -15,23 +15,38 @@ import { RestTimerBar } from './components/RestTimerBar';
 import { SettingsView } from './components/SettingsView';
 import { WorkoutView } from './components/WorkoutView';
 import { BASE_WORKOUTS } from './data/program';
-import { mergePendingOps, pullFromSheets, pushToSheets } from './services/sheetsSync';
+import {
+  mergePendingOps,
+  pullFromSheets,
+  pushToSheets,
+  validateAppsScriptUrl,
+} from './services/sheetsSync';
 import {
   createDemoPopulatedState,
   getDefaultAppState,
   loadAppState,
   saveAppState,
+  validateAndSanitizeBackupJSON,
 } from './services/storage';
 import type {
   AppState,
   BiometricEntry,
   ExerciseLog,
+  SetEntry,
   SyncSettings,
   TabRoute,
   WeekId,
 } from './types/workout';
 import { playTimerFinishedChime, triggerHapticTap } from './utils/audio';
-import { buildDefaultSetLogs, parseRepsRange } from './utils/calculations';
+import {
+  aggregateHybridSets,
+  buildDefaultSetLogs,
+  computeEpley1RM,
+  normalizeRpeValue,
+  parseRepsRange,
+  parseSheetNoteToSets,
+  toNumeric,
+} from './utils/calculations';
 
 interface TimerState {
   active: boolean;
@@ -49,6 +64,7 @@ export function App() {
   );
   const [toast, setToast] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [remoteDefaultPinWarn, setRemoteDefaultPinWarn] = useState(false);
 
   const [timer, setTimer] = useState<TimerState>({
     active: false,
@@ -59,22 +75,65 @@ export function App() {
     targetEndMs: null,
   });
 
+  const stateRef = useRef<AppState>(state);
+  stateRef.current = state;
+
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
+  const dirtyBioRef = useRef<boolean>(false);
+  const syncInFlightRef = useRef<boolean>(false);
+  const queuedSyncRef = useRef<{ forceAll: boolean } | null>(null);
+
   const toastTimeoutRef = useRef<number | null>(null);
   const chimePlayedRef = useRef(false);
   const autoSyncTimerRef = useRef<number | null>(null);
 
+  const commitState = useCallback((updater: AppState | ((prev: AppState) => AppState)) => {
+    setState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      stateRef.current = next;
+      saveAppState(next);
+      return next;
+    });
+  }, []);
+
   const notify = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimeoutRef.current) window.clearTimeout(toastTimeoutRef.current);
-    toastTimeoutRef.current = window.setTimeout(() => setToast(null), 3200);
+    toastTimeoutRef.current = window.setTimeout(() => setToast(null), 3400);
   }, []);
 
-  // Persist every state change immediately
+  // Persist pending offline ops into dirty sets on mount
   useEffect(() => {
-    saveAppState(state);
-  }, [state]);
+    state.pendingQueue.forEach((op) => {
+      if (op.type === 'biometrics' || op.type === 'all') {
+        dirtyBioRef.current = true;
+      }
+      if (op.keys && op.keys.length > 0) {
+        op.keys.forEach((k) => dirtyKeysRef.current.add(k));
+      } else if (op.type === 'all') {
+        Object.keys(stateRef.current.logs).forEach((k) => {
+          const entry = stateRef.current.logs[k];
+          if (entry.done || entry.actualWeight !== '' || entry.actualReps !== '' || entry.actualRpe !== '') {
+            dirtyKeysRef.current.add(k);
+          }
+        });
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const pushRef = useRef<(() => Promise<void>) | null>(null);
+  // Ensure localStorage flushes if iOS backgrounds/suspends immediately
+  useEffect(() => {
+    const flushLocal = () => saveAppState(stateRef.current);
+    window.addEventListener('pagehide', flushLocal);
+    window.addEventListener('visibilitychange', flushLocal);
+    return () => {
+      window.removeEventListener('pagehide', flushLocal);
+      window.removeEventListener('visibilitychange', flushLocal);
+    };
+  }, []);
+
+  const flushSyncRef = useRef<((forceAll?: boolean) => Promise<void>) | null>(null);
 
   // Network listeners
   useEffect(() => {
@@ -82,8 +141,10 @@ export function App() {
       setIsOnline(true);
       notify('Réseau retrouvé — synchronisation en cours...');
       window.setTimeout(() => {
-        pushRef.current?.();
-      }, 400);
+        if (dirtyKeysRef.current.size > 0 || dirtyBioRef.current || stateRef.current.pendingQueue.length > 0) {
+          flushSyncRef.current?.(false);
+        }
+      }, 450);
     };
     const goOffline = () => {
       setIsOnline(false);
@@ -100,7 +161,7 @@ export function App() {
   // Timestamp-accurate Rest Timer (survives screen lock)
   useEffect(() => {
     if (!timer.active || !timer.isRunning || !timer.targetEndMs) return;
-    const id = window.setInterval(() => {
+    const syncTick = () => {
       const left = Math.max(0, Math.ceil((timer.targetEndMs! - Date.now()) / 1000));
       setTimer((prev) => {
         if (!prev.isRunning) return prev;
@@ -113,8 +174,13 @@ export function App() {
         }
         return { ...prev, remainingSeconds: left };
       });
-    }, 300);
-    return () => window.clearInterval(id);
+    };
+    const id = window.setInterval(syncTick, 300);
+    window.addEventListener('visibilitychange', syncTick);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('visibilitychange', syncTick);
+    };
   }, [timer.active, timer.isRunning, timer.targetEndMs]);
 
   const startRestTimer = useCallback((seconds: number, label: string) => {
@@ -167,55 +233,95 @@ export function App() {
     }));
   };
 
-  const handlePushToSheets = useCallback(
-    async (keysToSync?: string[]) => {
-      if (!state.syncSettings.scriptUrl.trim()) {
-        notify('Configure ton URL Apps Script dans Réglages pour synchroniser.');
+  const executeSync = useCallback(
+    async (forceAll = false, explicitKeys?: string[]) => {
+      const current = stateRef.current;
+      const urlErr = validateAppsScriptUrl(current.syncSettings.scriptUrl);
+      if (urlErr) {
+        notify(
+          current.syncSettings.scriptUrl.trim()
+            ? urlErr
+            : 'Configure ton URL Apps Script dans Synchro pour envoyer.'
+        );
         return;
       }
+
+      if (explicitKeys && explicitKeys.length > 0) {
+        explicitKeys.forEach((k) => dirtyKeysRef.current.add(k));
+      }
+
+      const snapshotKeys = Array.from(dirtyKeysRef.current);
+      const snapshotBio = dirtyBioRef.current;
+
       if (!isOnline) {
-        setState((prev) => ({
+        commitState((prev) => ({
           ...prev,
           pendingQueue: mergePendingOps(prev.pendingQueue, {
-            type: keysToSync ? 'logs' : 'all',
-            keys: keysToSync,
+            type: forceAll || snapshotBio ? 'all' : 'logs',
+            keys: snapshotKeys.length > 0 ? snapshotKeys : undefined,
           }),
         }));
         notify('Hors-ligne : modification ajoutée à la file de synchro.');
         return;
       }
 
+      if (syncInFlightRef.current) {
+        queuedSyncRef.current = {
+          forceAll: Boolean(queuedSyncRef.current?.forceAll || forceAll),
+        };
+        return;
+      }
+
+      syncInFlightRef.current = true;
       setIsSyncing(true);
+
       try {
-        const res = await pushToSheets(state.syncSettings, {
-          action: keysToSync ? 'push_logs' : 'push_all',
-          logs: state.logs,
-          biometrics: keysToSync ? undefined : state.biometrics,
-          keys: keysToSync,
+        const pushLogs = forceAll ? true : snapshotKeys.length > 0;
+        const pushBio = forceAll ? true : snapshotBio;
+
+        const action: 'push_all' | 'push_logs' | 'push_biometrics' =
+          forceAll || (pushLogs && pushBio)
+            ? 'push_all'
+            : pushBio
+            ? 'push_biometrics'
+            : 'push_logs';
+
+        const res = await pushToSheets(current.syncSettings, {
+          action,
+          logs: pushLogs ? current.logs : undefined,
+          biometrics: pushBio ? current.biometrics : undefined,
+          keys: forceAll ? undefined : snapshotKeys,
         });
 
-        if (res.status === 'ok') {
-          setState((prev) => ({
-            ...prev,
-            pendingQueue: [],
-            syncSettings: {
-              ...prev.syncSettings,
-              lastSyncedAt: res.serverTime ?? new Date().toISOString(),
-              lastSyncStatus: 'ok',
-              lastSyncMessage: `Synchronisé (${res.updatedExercises ?? 0} exos, ${res.updatedBiometrics ?? 0} bio)`,
-            },
-          }));
-          notify('Google Sheet mis à jour !');
-        } else {
+        if (res.status !== 'ok') {
           throw new Error(res.message ?? 'Erreur Apps Script');
         }
+
+        // Ne retire que les clés envoyées dans ce snapshot (les nouvelles modifs restent en attente)
+        snapshotKeys.forEach((k) => dirtyKeysRef.current.delete(k));
+        if (pushBio) {
+          dirtyBioRef.current = false;
+        }
+
+        const hasRemainingDirty = dirtyKeysRef.current.size > 0 || dirtyBioRef.current;
+        commitState((prev) => ({
+          ...prev,
+          pendingQueue: hasRemainingDirty ? prev.pendingQueue : [],
+          syncSettings: {
+            ...prev.syncSettings,
+            lastSyncedAt: res.serverTime ?? new Date().toISOString(),
+            lastSyncStatus: 'ok',
+            lastSyncMessage: `Synchronisé (${res.updatedExercises ?? 0} exos, ${res.updatedBiometrics ?? 0} bio)`,
+          },
+        }));
+        notify('Google Sheet mis à jour !');
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Erreur réseau';
-        setState((prev) => ({
+        commitState((prev) => ({
           ...prev,
           pendingQueue: mergePendingOps(prev.pendingQueue, {
-            type: keysToSync ? 'logs' : 'all',
-            keys: keysToSync,
+            type: forceAll || snapshotBio ? 'all' : 'logs',
+            keys: snapshotKeys.length > 0 ? snapshotKeys : undefined,
           }),
           syncSettings: {
             ...prev.syncSettings,
@@ -225,68 +331,129 @@ export function App() {
         }));
         notify(`Synchro différée (${msg})`);
       } finally {
+        syncInFlightRef.current = false;
         setIsSyncing(false);
+        const queued = queuedSyncRef.current;
+        queuedSyncRef.current = null;
+        if (queued || dirtyKeysRef.current.size > 0 || dirtyBioRef.current) {
+          window.setTimeout(() => {
+            if (!syncInFlightRef.current) {
+              flushSyncRef.current?.(Boolean(queued?.forceAll));
+            }
+          }, 300);
+        }
       }
     },
-    [state.syncSettings, state.logs, state.biometrics, isOnline, notify]
+    [commitState, isOnline, notify]
   );
 
   useEffect(() => {
-    pushRef.current = async () => {
-      if (state.pendingQueue.length > 0 && state.syncSettings.scriptUrl.trim() && !isSyncing) {
-        await handlePushToSheets();
-      }
+    flushSyncRef.current = async (forceAll = false) => {
+      await executeSync(forceAll);
     };
-  }, [state.pendingQueue.length, state.syncSettings.scriptUrl, isSyncing, handlePushToSheets]);
+  }, [executeSync]);
 
-  const scheduleAutoSync = useCallback(
-    (keys?: string[]) => {
-      if (!state.syncSettings.scriptUrl.trim() || !state.syncSettings.autoSync) return;
-      if (!isOnline) {
-        setState((prev) => ({
-          ...prev,
-          pendingQueue: mergePendingOps(prev.pendingQueue, {
-            type: keys ? 'logs' : 'all',
-            keys,
-          }),
-        }));
-        return;
-      }
-      if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
-      autoSyncTimerRef.current = window.setTimeout(() => {
-        handlePushToSheets(keys);
-      }, 1800);
-    },
-    [state.syncSettings.scriptUrl, state.syncSettings.autoSync, isOnline, handlePushToSheets]
-  );
+  const scheduleAutoSync = useCallback(() => {
+    const current = stateRef.current;
+    if (!current.syncSettings.scriptUrl.trim() || !current.syncSettings.autoSync) return;
+
+    if (!isOnline) {
+      const snapshotKeys = Array.from(dirtyKeysRef.current);
+      commitState((prev) => ({
+        ...prev,
+        pendingQueue: mergePendingOps(prev.pendingQueue, {
+          type: dirtyBioRef.current ? 'all' : 'logs',
+          keys: snapshotKeys.length > 0 ? snapshotKeys : undefined,
+        }),
+      }));
+      return;
+    }
+
+    if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
+    autoSyncTimerRef.current = window.setTimeout(() => {
+      executeSync(false);
+    }, 1800);
+  }, [commitState, executeSync, isOnline]);
 
   const handlePullFromSheets = async () => {
-    if (!state.syncSettings.scriptUrl.trim()) {
-      notify('Renseigne l’URL Google Apps Script d’abord.');
+    const current = stateRef.current;
+    const urlErr = validateAppsScriptUrl(current.syncSettings.scriptUrl);
+    if (urlErr) {
+      notify(urlErr);
       return;
     }
     setIsSyncing(true);
     try {
-      const res = await pullFromSheets(state.syncSettings);
+      const res = await pullFromSheets(current.syncSettings);
       if (res.status !== 'ok') {
         throw new Error(res.message ?? 'Erreur lors de la lecture');
       }
+      if (typeof res.pinIsDefault === 'boolean') {
+        setRemoteDefaultPinWarn(res.pinIsDefault);
+      }
 
-      setState((prev) => {
+      commitState((prev) => {
         const nextLogs = { ...prev.logs };
         if (res.logs) {
           Object.entries(res.logs).forEach(([key, remote]) => {
-            if (nextLogs[key]) {
-              nextLogs[key] = {
-                ...nextLogs[key],
-                actualWeight: remote.actualWeight,
-                actualReps: remote.actualReps,
-                actualRpe: remote.actualRpe,
-                status: remote.status,
-                done: remote.done,
-                sheetNote: remote.sheetNote,
-              };
+            const existing = nextLogs[key];
+            if (!existing) return;
+
+            const normalizedRpe = normalizeRpeValue(remote.actualRpe);
+            const parsedNote = parseSheetNoteToSets(remote.sheetNote, existing.sets, remote.done);
+
+            // Préserver la précision locale s'il s'agit exactement du même détail déjà en cache
+            let nextSetLogs: SetEntry[] = existing.setLogs;
+            let nextUsePerSet = existing.usePerSet;
+
+            let localBest1RM = 0;
+            existing.setLogs.forEach((s) => {
+              const rm = computeEpley1RM(toNumeric(s.weight), toNumeric(s.reps));
+              if (rm > localBest1RM) localBest1RM = rm;
+            });
+            const localAgg = existing.usePerSet
+              ? aggregateHybridSets(existing.setLogs, existing.sets, localBest1RM)
+              : null;
+
+            const localMatchesRemote =
+              localAgg &&
+              remote.sheetNote &&
+              localAgg.sheetNote === remote.sheetNote &&
+              existing.done === remote.done;
+
+            if (localMatchesRemote) {
+              nextSetLogs = existing.setLogs.map((s) => ({ ...s, done: remote.done || s.done }));
+              nextUsePerSet = true;
+            } else if (parsedNote) {
+              nextSetLogs = parsedNote.setLogs;
+              nextUsePerSet = parsedNote.hasDistinctSets;
+            } else if (!remote.actualWeight && !remote.actualReps && !remote.done) {
+              nextSetLogs = buildDefaultSetLogs(
+                existing.sets,
+                existing.targetWeight > 0 ? existing.targetWeight : '',
+                ''
+              );
+              nextUsePerSet = false;
+            } else {
+              nextSetLogs = buildDefaultSetLogs(
+                existing.sets,
+                remote.actualWeight || (existing.targetWeight > 0 ? existing.targetWeight : ''),
+                remote.actualReps
+              ).map((s) => ({ ...s, done: remote.done }));
+              nextUsePerSet = false;
             }
+
+            nextLogs[key] = {
+              ...existing,
+              actualWeight: remote.actualWeight,
+              actualReps: remote.actualReps,
+              actualRpe: normalizedRpe,
+              status: remote.status,
+              done: remote.done,
+              sheetNote: remote.sheetNote,
+              setLogs: nextSetLogs,
+              usePerSet: nextUsePerSet,
+            };
           });
         }
 
@@ -310,6 +477,9 @@ export function App() {
           };
         });
 
+        dirtyKeysRef.current.clear();
+        dirtyBioRef.current = false;
+
         return {
           ...prev,
           logs: nextLogs,
@@ -317,6 +487,7 @@ export function App() {
           pendingQueue: [],
           syncSettings: {
             ...prev.syncSettings,
+            sheetUrl: res.spreadsheetUrl ?? prev.syncSettings.sheetUrl,
             lastSyncedAt: res.serverTime ?? new Date().toISOString(),
             lastSyncStatus: 'ok',
             lastSyncMessage: 'Données importées depuis Google Sheets',
@@ -333,67 +504,106 @@ export function App() {
   };
 
   const handleUpdateLog = (key: string, next: ExerciseLog) => {
-    setState((prev) => ({
+    commitState((prev) => ({
       ...prev,
       logs: { ...prev.logs, [key]: next },
     }));
-    scheduleAutoSync([key]);
+    dirtyKeysRef.current.add(key);
+    scheduleAutoSync();
   };
 
   const handleToggleAllWorkout = (weekId: WeekId, wIdx: number, markDone: boolean) => {
     const wo = BASE_WORKOUTS[wIdx];
     const changedKeys: string[] = [];
 
-    setState((prev) => {
+    commitState((prev) => {
       const nextLogs = { ...prev.logs };
       wo.exercises.forEach((ex, eIdx) => {
         const key = `${weekId}_${wIdx}_${eIdx}`;
         const cur = nextLogs[key];
         if (!cur) return;
         const parsed = parseRepsRange(ex.reps);
-        const filledWeight =
-          cur.actualWeight || (cur.targetWeight > 0 ? String(cur.targetWeight) : '');
-        const filledReps = cur.actualReps || String(parsed.max);
+        const fallbackWeight =
+          cur.actualWeight !== ''
+            ? cur.actualWeight
+            : cur.targetWeight > 0
+            ? String(cur.targetWeight)
+            : '';
+        const fallbackReps = cur.actualReps !== '' ? cur.actualReps : String(parsed.max);
 
-        nextLogs[key] = markDone
-          ? {
-              ...cur,
-              actualWeight: filledWeight,
-              actualReps: filledReps,
+        if (markDone) {
+          const hasPerSetDetails =
+            cur.usePerSet || cur.setLogs.some((s) => toNumeric(s.reps) > 0);
+
+          let nextSetLogs: SetEntry[];
+          let nextWeight = fallbackWeight;
+          let nextReps = fallbackReps;
+          let nextNote = cur.sheetNote;
+
+          if (hasPerSetDetails && cur.setLogs.length > 0) {
+            nextSetLogs = cur.setLogs.map((s) => ({
+              ...s,
+              weight: s.weight !== '' ? s.weight : fallbackWeight,
+              reps: s.reps !== '' ? s.reps : fallbackReps,
               done: true,
-              status: 'FAIT',
-              setLogs: buildDefaultSetLogs(cur.sets, filledWeight, filledReps).map((s) => ({
-                ...s,
-                done: true,
-              })),
-              updatedAt: new Date().toISOString(),
-            }
-          : {
-              ...cur,
-              done: false,
-              status: 'À FAIRE',
-              setLogs: cur.setLogs.map((s) => ({ ...s, done: false })),
-              updatedAt: new Date().toISOString(),
-            };
+            }));
+
+            let best1RM = 0;
+            nextSetLogs.forEach((s) => {
+              const rm = computeEpley1RM(toNumeric(s.weight), toNumeric(s.reps));
+              if (rm > best1RM) best1RM = rm;
+            });
+            const agg = aggregateHybridSets(nextSetLogs, cur.sets, best1RM);
+            if (agg.actualWeight !== '') nextWeight = agg.actualWeight;
+            if (agg.actualReps !== '') nextReps = agg.actualReps;
+            if (cur.usePerSet) nextNote = agg.sheetNote;
+          } else {
+            nextSetLogs = buildDefaultSetLogs(cur.sets, fallbackWeight, fallbackReps).map((s) => ({
+              ...s,
+              done: true,
+            }));
+          }
+
+          nextLogs[key] = {
+            ...cur,
+            actualWeight: nextWeight,
+            actualReps: nextReps,
+            done: true,
+            status: 'FAIT',
+            setLogs: nextSetLogs,
+            sheetNote: nextNote,
+            updatedAt: new Date().toISOString(),
+          };
+        } else {
+          nextLogs[key] = {
+            ...cur,
+            done: false,
+            status: 'À FAIRE',
+            setLogs: cur.setLogs.map((s) => ({ ...s, done: false })),
+            updatedAt: new Date().toISOString(),
+          };
+        }
         changedKeys.push(key);
+        dirtyKeysRef.current.add(key);
       });
       return { ...prev, logs: nextLogs };
     });
 
     notify(markDone ? 'Séance validée à 100% !' : 'Séance réinitialisée');
-    scheduleAutoSync(changedKeys);
+    scheduleAutoSync();
   };
 
   const handleUpdateBiometric = (idx: number, patch: Partial<BiometricEntry>) => {
-    setState((prev) => ({
+    commitState((prev) => ({
       ...prev,
       biometrics: prev.biometrics.map((b, i) => (i === idx ? { ...b, ...patch } : b)),
     }));
+    dirtyBioRef.current = true;
     scheduleAutoSync();
   };
 
   const handleUpdateSyncSettings = (patch: Partial<SyncSettings>) => {
-    setState((prev) => ({
+    commitState((prev) => ({
       ...prev,
       syncSettings: { ...prev.syncSettings, ...patch },
     }));
@@ -401,10 +611,15 @@ export function App() {
 
   const switchTab = (tab: TabRoute) => {
     triggerHapticTap();
-    setState((prev) => ({ ...prev, activeTab: tab }));
+    commitState((prev) => ({ ...prev, activeTab: tab }));
   };
 
   const hasSyncUrl = Boolean(state.syncSettings.scriptUrl.trim());
+
+  const handleSyncSessionOrDirty = (weekId: WeekId, wIdx: number) => {
+    const keys = BASE_WORKOUTS[wIdx].exercises.map((_, eIdx) => `${weekId}_${wIdx}_${eIdx}`);
+    executeSync(false, keys);
+  };
 
   return (
     <div className="app-shell">
@@ -424,8 +639,10 @@ export function App() {
             onClick={() => {
               if (!hasSyncUrl) {
                 switchTab('settings');
+              } else if (dirtyKeysRef.current.size > 0 || dirtyBioRef.current || state.pendingQueue.length > 0) {
+                executeSync(false);
               } else {
-                handlePushToSheets();
+                executeSync(true);
               }
             }}
             className={`sync-pill ${
@@ -480,18 +697,18 @@ export function App() {
             logs={state.logs}
             sessionKneeCheck={state.sessionKneeCheck}
             hasSyncConfigured={hasSyncUrl}
-            onSelectWeek={(weekId) => setState((prev) => ({ ...prev, selectedWeekId: weekId }))}
-            onSelectWorkout={(wIdx) => setState((prev) => ({ ...prev, selectedWorkoutIdx: wIdx }))}
+            onSelectWeek={(weekId) => commitState((prev) => ({ ...prev, selectedWeekId: weekId }))}
+            onSelectWorkout={(wIdx) => commitState((prev) => ({ ...prev, selectedWorkoutIdx: wIdx }))}
             onUpdateLog={handleUpdateLog}
             onUpdateKneeCheck={(sessionKey, score) =>
-              setState((prev) => ({
+              commitState((prev) => ({
                 ...prev,
                 sessionKneeCheck: { ...prev.sessionKneeCheck, [sessionKey]: score },
               }))
             }
             onToggleAllWorkout={handleToggleAllWorkout}
             onStartRestTimer={startRestTimer}
-            onSyncNow={() => handlePushToSheets()}
+            onSyncNow={() => handleSyncSessionOrDirty(state.selectedWeekId, state.selectedWorkoutIdx)}
           />
         )}
 
@@ -501,7 +718,7 @@ export function App() {
             logs={state.logs}
             biometrics={state.biometrics}
             onOpenWeek={(weekId) =>
-              setState((prev) => ({
+              commitState((prev) => ({
                 ...prev,
                 selectedWeekId: weekId,
                 activeTab: 'workout',
@@ -515,39 +732,48 @@ export function App() {
             biometrics={state.biometrics}
             hasSyncConfigured={hasSyncUrl}
             onUpdateEntry={handleUpdateBiometric}
-            onSyncNow={() => handlePushToSheets()}
+            onSyncNow={() => {
+              dirtyBioRef.current = true;
+              executeSync(false);
+            }}
           />
         )}
 
         {state.activeTab === 'settings' && (
           <SettingsView
             state={state}
+            remoteDefaultPinWarn={remoteDefaultPinWarn}
+            onPinCheckResult={setRemoteDefaultPinWarn}
             onUpdateSyncSettings={handleUpdateSyncSettings}
             onPullFromSheets={handlePullFromSheets}
-            onPushToSheets={() => handlePushToSheets()}
+            onPushToSheets={() => executeSync(true)}
             onLoadDemo={() => {
-              setState((prev) => createDemoPopulatedState(prev));
+              commitState((prev) => createDemoPopulatedState(prev));
               notify('Données démo S17–S18 chargées !');
             }}
             onResetAll={() => {
-              setState(getDefaultAppState());
+              dirtyKeysRef.current.clear();
+              dirtyBioRef.current = false;
+              commitState(getDefaultAppState());
               notify('Données locales réinitialisées.');
             }}
             onImportJSON={(raw) => {
               try {
-                const parsed = JSON.parse(raw);
-                if (!parsed.logs || !parsed.biometrics) {
-                  throw new Error('Format JSON invalide');
-                }
-                setState((prev) => ({
+                const sanitized = validateAndSanitizeBackupJSON(
+                  raw,
+                  stateRef.current.logs,
+                  stateRef.current.biometrics,
+                  stateRef.current.sessionKneeCheck
+                );
+                commitState((prev) => ({
                   ...prev,
-                  logs: { ...prev.logs, ...parsed.logs },
-                  biometrics: parsed.biometrics,
-                  sessionKneeCheck: parsed.sessionKneeCheck ?? prev.sessionKneeCheck,
+                  logs: sanitized.logs,
+                  biometrics: sanitized.biometrics,
+                  sessionKneeCheck: sanitized.sessionKneeCheck,
                 }));
                 notify('Sauvegarde restaurée avec succès !');
               } catch {
-                notify('Impossible de lire ce fichier JSON.');
+                notify('Fichier JSON invalide ou corrompu.');
               }
             }}
             onNotify={notify}

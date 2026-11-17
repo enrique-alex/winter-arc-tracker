@@ -1,8 +1,5 @@
 import type { ProtocolCardData, WeekMeta, WorkoutTemplate } from '../types/workout';
 
-export const SPREADSHEET_URL =
-  'https://docs.google.com/spreadsheets/d/1BayEjwQOVgaxVj0n-wsfFoDVWKE1Oeds5CncH81AbAI/edit';
-
 export const WEEKS_META: WeekMeta[] = [
   {
     id: 'S17',
